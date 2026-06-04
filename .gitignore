@@ -1,0 +1,14 @@
+# Swift Package Manager / 构建产物
+.build/
+build/
+*.xcodeproj
+.swiftpm/
+
+# 资源备份 / 缓存
+.asset-backups/
+
+# macOS
+.DS_Store
+
+# Figma 导出中间件（按需保留，默认不入库）
+# figma/
