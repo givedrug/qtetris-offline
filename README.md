@@ -1,6 +1,6 @@
 # QTetris · 单机版
 
-> 逆向自《Q块单机 3.0.5.exe》的俄罗斯方块 macOS 原生复刻。最大特色:键盘 **DAS / ARR** 完全可调,把对战级手感带进单机练习。
+> 逆向自《Q块单机版》的俄罗斯方块 macOS 原生复刻。最大特色:键盘 **DAS / ARR** 完全可调,把对战级手感带进单机练习。
 
 ![Swift](https://img.shields.io/badge/Swift-5.9-orange)
 ![Platform](https://img.shields.io/badge/macOS-13%2B-blue)
@@ -10,7 +10,7 @@
 
 ## 简介
 
-QTetris 把 Windows 上的《Q块单机 3.0.5.exe》重写为 macOS 原生应用。界面沿用原版 800×600 的视觉布局,核心逻辑通过反汇编原版关键算法(DAS/ARR 时间戳判定、踢墙、计分)逐项还原,并在此之上叠加了一套**现代 Tetris Guideline 合规实现**。
+QTetris 把 Windows 上的《Q块单机版》重写为 macOS 原生应用。界面沿用原版 800×600 的视觉布局,核心逻辑通过反汇编原版关键算法(DAS/ARR 时间戳判定、踢墙、计分)逐项还原,并在此之上叠加了一套**现代 Tetris Guideline 合规实现**。
 
 - **双玩法模式** — 经典模式复刻 QQ 原版手感;现代模式提供 SRS、锁定延迟、T-Spin、B2B+Combo 全套 Guideline 规则。
 - **手感全可调** — DAS、ARR、软降速率、下落重力、攻击强度全部开放为滑块,并提供新手/进阶/大师预设。
