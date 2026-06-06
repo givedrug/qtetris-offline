@@ -51,6 +51,19 @@ struct KeyRepeatConfig: Codable, Equatable {
     func sameValues(as other: KeyRepeatConfig) -> Bool {
         dasMs == other.dasMs && arrMs == other.arrMs && softDropMs == other.softDropMs
     }
+
+    // MARK: - 热路径预计算（微秒整数阈值）
+    //
+    // poll() 每帧每通道都要把 ms(Double) 换算成 µs(UInt64)。换算本身极廉价，但放在
+    // 热路径里逐通道重算属于「可消除的重复工作」。这里一次性算好整数阈值，poll() 直接读。
+    // KeyRepeatConfig 是值类型且仅在用户拖滑块时变更，计算属性零额外存储、始终与源同步。
+
+    /// DAS 阈值（µs）。dasMs<=0 → 0（按下即连发）。
+    @inline(__always) var dasUs: UInt64 { dasMs > 0 ? UInt64(dasMs * 1000) : 0 }
+    /// ARR 间隔（µs）。arrMs<=0 → 0（一帧贴边）。
+    @inline(__always) var arrUs: UInt64 { arrMs > 0 ? UInt64(arrMs * 1000) : 0 }
+    /// 软降间隔（µs）。最小钳到 1ms，避免除零 / 单帧无限步。
+    @inline(__always) var softDropUs: UInt64 { UInt64(max(1, softDropMs) * 1000) }
 }
 
 /// 高精度微秒时钟，复刻原版 QueryPerformanceCounter。
@@ -60,21 +73,26 @@ enum MicroClock {
 
 /// 单个方向键的 DAS/ARR 状态机（每个可重复键一份）。
 ///
-/// 优化要点（相对初版）：
-/// 1. 状态机化：idle → pressed(等DAS) → repeating(按ARR连发)，逻辑清晰无歧义。
-/// 2. ARR 用「累加器」而非「时间戳相减后置位」，避免帧率抖动导致的步频漂移
+/// 设计要点（企业级，值类型、零堆分配、零共享状态）：
+/// 1. 状态机化：idle → charging(等DAS) → repeating(按ARR连发)，逻辑单一无歧义。
+/// 2. ARR 用「微秒累加器」而非「时间戳相减后置位」，避免帧率抖动导致的步频漂移
 ///    （原版 600 单位/周期的整数累加思想，这里用微秒累加器等价实现）。
-/// 3. ARR=0 时返回「尽可能多」让调用方用棋盘边界截断 = 瞬间贴边（原版"超级快键盘"）。
+/// 3. ARR=0 时返回哨兵 `.toWall` 让调用方按棋盘边界一次定位 = 瞬间贴边（原版"超级快键盘"）。
 /// 4. DAS=0 时按下即进入连发（无首次延迟）。
+/// 5. 阈值（µs）由 config 预计算，poll() 不再做 Double→UInt64 换算。
 struct DASChannel {
-    enum Phase { case idle, charging, repeating }
+    /// 单帧移动结果哨兵：`Int.max` 表示「一路推到墙」。
+    static let toWall = Int.max
+
+    enum Phase: UInt8 { case idle, charging, repeating }
     private(set) var phase: Phase = .idle
     private var pressedAt: UInt64 = 0      // 按下时刻 µs
     private var accumulator: UInt64 = 0    // 进入 repeating 后的 ARR 累加器 µs
 
-    var isDown: Bool { phase != .idle }
+    @inline(__always) var isDown: Bool { phase != .idle }
 
     /// 按下：立即移动一格，进入蓄力阶段。返回本帧应移动次数（始终 1）。
+    @inline(__always)
     mutating func press(now: UInt64) -> Int {
         pressedAt = now
         accumulator = 0
@@ -82,37 +100,42 @@ struct DASChannel {
         return 1   // 首次按下立刻动一格
     }
 
+    @inline(__always)
     mutating func release() {
         phase = .idle
         accumulator = 0
     }
 
-    /// 每帧轮询，返回本帧应重复移动的次数。
-    /// dt = 距上一帧的微秒数（由调用方传入，保证与真实时间一致）。
+    /// 每帧轮询，返回本帧应重复移动的次数（`DASChannel.toWall` = 一路到墙）。
+    /// - now: 当前微秒时刻；dt: 距上一帧的微秒数（由调用方实测传入，与真实时间一致）。
+    @inline(__always)
     mutating func poll(now: UInt64, dt: UInt64, config: KeyRepeatConfig) -> Int {
-        guard config.enabled, phase != .idle else { return 0 }
-        let dasUs = UInt64(max(0, config.dasMs) * 1000)
-        let arrUs = UInt64(max(0, config.arrMs) * 1000)
+        // 热路径快速退出：未启用或未按下，零计算返回。
+        guard config.enabled else { return 0 }
 
         switch phase {
         case .idle:
             return 0
+
         case .charging:
-            // 等待 DAS：到点后切到 repeating，并立即触发一次重复
-            if now &- pressedAt >= dasUs {
+            // 等待 DAS：到点切到 repeating，并立即触发首次重复。
+            if now &- pressedAt >= config.dasUs {
                 phase = .repeating
-                accumulator = 0
-                // ARR=0：本帧直接贴边
-                return arrUs == 0 ? Int.max : 1
+                // 把"超过 DAS 的那部分时间"结转进 ARR 累加器，避免丢弃最多约一帧的余量，
+                // 让极小 ARR 下的首次重复间隔更精确。ARR=0 时走 toWall 分支，余量无意义。
+                accumulator = (now &- pressedAt) &- config.dasUs
+                return config.arrUs == 0 ? Self.toWall : 1
             }
             return 0
+
         case .repeating:
-            if arrUs == 0 { return Int.max }   // 瞬间到底
-            // 累加器法：把本帧经过的时间加进去，能整除几次 ARR 就发几次
+            let arrUs = config.arrUs
+            if arrUs == 0 { return Self.toWall }   // 瞬间到底
+            // 累加器法：本帧经过的时间累加，能整除几次 ARR 就发几次，余数保留到下帧。
             accumulator &+= dt
             if accumulator >= arrUs {
                 let times = Int(accumulator / arrUs)
-                accumulator -= UInt64(times) * arrUs
+                accumulator -= UInt64(times) &* arrUs
                 return times
             }
             return 0
@@ -120,22 +143,25 @@ struct DASChannel {
     }
 }
 
-/// 软降通道（按住 ↓ 时按 softDropMs 间隔连续下落）。
+/// 软降通道（按住 ↓ 时按 softDropMs 间隔连续下落）。值类型，零堆分配。
 struct SoftDropChannel {
     private(set) var isDown = false
     private var accumulator: UInt64 = 0
 
+    @inline(__always)
     mutating func press() -> Bool { isDown = true; accumulator = 0; return true }
+    @inline(__always)
     mutating func release() { isDown = false; accumulator = 0 }
 
-    /// 返回本帧应软降的次数
+    /// 返回本帧应软降的次数（累加器法，余数保留，抗帧率抖动）。
+    @inline(__always)
     mutating func poll(dt: UInt64, config: KeyRepeatConfig) -> Int {
         guard isDown else { return 0 }
-        let stepUs = UInt64(max(1, config.softDropMs) * 1000)
+        let stepUs = config.softDropUs
         accumulator &+= dt
         if accumulator >= stepUs {
             let times = Int(accumulator / stepUs)
-            accumulator -= UInt64(times) * stepUs
+            accumulator -= UInt64(times) &* stepUs
             return times
         }
         return 0

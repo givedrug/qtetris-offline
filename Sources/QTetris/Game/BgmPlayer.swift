@@ -47,12 +47,23 @@ final class BgmPlayer {
         return nil
     }
 
+    // 当前已加载的曲目，用于判断能否复用 player（避免每次开局都重新解码音频）
+    private var loadedTrack: Track?
+
     /// 开始/重启 BGM 播放
     func start() {
         shouldBePlaying = true
         guard enabled else { return }
+        // 曲目未变且 player 已就绪：复用同一实例，仅重置到开头播放，不重新解码
+        if let p = player, loadedTrack == track {
+            p.currentTime = 0
+            p.play()
+            isPlaying = p.isPlaying
+            return
+        }
         player?.stop()
         player = makePlayer(for: track)
+        loadedTrack = track
         player?.play()
         isPlaying = player?.isPlaying ?? false
     }
@@ -62,6 +73,7 @@ final class BgmPlayer {
         shouldBePlaying = false
         player?.stop()
         player = nil
+        loadedTrack = nil
         isPlaying = false
     }
 

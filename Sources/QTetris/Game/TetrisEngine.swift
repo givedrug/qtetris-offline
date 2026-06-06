@@ -91,8 +91,10 @@ final class TetrisEngine {
     private var bag: [PieceType] = []
 
     var gravityInterval: Double {
-        max(0.05, 0.8 - Double(level - 1) * 0.07)
+        gravityConfig.interval(forLevel: level)
     }
+    /// 下落速度配置（渐进加速 / 固定速度）。由 ViewModel 在开局前同步。
+    var gravityConfig = GravityConfig.default
 
     // MARK: - 锁定延迟状态（仅现代模式）
     let lockDelayMs: Double = 500       // 落地后锁定前的延迟
@@ -207,11 +209,13 @@ final class TetrisEngine {
     // MARK: - 碰撞检测
 
     private func collides(_ piece: ActivePiece) -> Bool {
-        for c in piece.cells {
-            if c.x < 0 || c.x >= Self.cols || c.y >= Self.rows { return true }
-            if c.y >= 0 && grid[c.y][c.x] != 0 { return true }
+        var hit = false
+        piece.forEachCell { x, y in
+            if x < 0 || x >= Self.cols || y >= Self.rows { hit = true; return false }
+            if y >= 0 && grid[y][x] != 0 { hit = true; return false }
+            return true   // 本格通过，继续检查下一格
         }
-        return false
+        return hit
     }
 
     /// 当前方块是否已落地（再下一格即碰撞）
@@ -240,6 +244,26 @@ final class TetrisEngine {
             return true
         }
         return false
+    }
+
+    /// ARR=0「瞬间贴墙」专用：沿 dx 方向一次滑到不能再滑，**只触发一次** active 赋值
+    /// （即只一次 version 自增 / 一次锁定重置），避免逐格 moveLeft×N 的 N 次 didSet 抖动。
+    /// 返回是否至少移动了一格。
+    @discardableResult
+    func moveToWall(dx: Int) -> Bool {
+        guard var p = active, !isPaused, !isGameOver, dx != 0 else { return false }
+        var moved = false
+        while true {
+            var n = p; n.x += dx
+            if collides(n) { break }
+            p = n; moved = true
+        }
+        if moved {
+            active = p              // 单次赋值：一次 version 自增
+            lastMoveWasRotation = false
+            noteLockReset()
+        }
+        return moved
     }
 
     /// 软降一格，成功 +1 分；落地行为依模式而定
@@ -365,41 +389,54 @@ final class TetrisEngine {
             if cy < 0 { return false }                                       // 天花板以上算空
             return grid[cy][cx] != 0
         }
-        let occ = corners.map { occupied($0.0, $0.1) }
-        let count = occ.filter { $0 }.count
+        // 内联累加角点占用，省掉 corners.map / .filter 的临时数组分配
+        let o0 = occupied(corners[0].0, corners[0].1)
+        let o1 = occupied(corners[1].0, corners[1].1)
+        let o2 = occupied(corners[2].0, corners[2].1)
+        let o3 = occupied(corners[3].0, corners[3].1)
+        let occ = [o0, o1, o2, o3]
+        let count = (o0 ? 1:0) + (o1 ? 1:0) + (o2 ? 1:0) + (o3 ? 1:0)
         if count < 3 { return .none }
         // 朝向决定"前两角"（T 尖端方向那一侧）：0=尖朝上,1=右,2=下,3=左
-        let frontPairs: [Int:(Int,Int)] = [0:(0,1), 1:(1,3), 2:(2,3), 3:(0,2)]
+        // 用 static 数组按 rot 下标取，避免每次 lock 重建字典 + 强解包。
         let rot = ((p.rotation % 4) + 4) % 4
-        let (a, b) = frontPairs[rot]!
+        let (a, b) = Self.tspinFrontPairs[rot]
         if occ[a] && occ[b] { return .full }     // 前两角都占 → full
         if lastKickIndex == 4 { return .full }    // 大踢墙（TST/fin）→ 升级为 full
         return .mini
     }
+    private static let tspinFrontPairs: [(Int, Int)] = [(0,1), (1,3), (2,3), (0,2)]
+    private static let lineClearBase = [0, 100, 300, 500, 800]   // 0/1/2/3/4 行的基础分
 
     // MARK: - 锁定 + 消行
 
     private func lockPiece() {
         guard let p = active else { return }
         let tspin = detectTSpin()   // 写入棋盘前判定（角点不属于 T 自身格）
-        for c in p.cells where c.y >= 0 {
-            grid[c.y][c.x] = p.type.rawValue
+        // H1/H2 优化：落子写入 + 消行合并到同一个局部副本，最后只对 grid 赋值一次，
+        // 避免逐格写入触发整盘 COW 拷贝、以及 lockPiece 写完又被 clearLines 整盘重建的冗余。
+        var g = grid
+        p.forEachCell { x, y in
+            if y >= 0 { g[y][x] = p.type.rawValue }
+            return true
         }
         lockTimestamps.append(nowSec())
         onSfx?(.lock)
-        clearLines(tspin: tspin)
+        clearLines(tspin: tspin, into: &g)
+        grid = g                    // 一次性赋值：单次 COW + 单次 version 自增
         // 锁定后重置锁定延迟状态
         lockAccumMs = 0; lockResetCount = 0
         spawn()
     }
 
-    private func clearLines(tspin: TSpin) {
-        var newGrid = grid.filter { row in row.contains(0) }
+    /// 在传入的棋盘副本上就地消行（不直接改 self.grid，由调用方统一赋值）
+    private func clearLines(tspin: TSpin, into g: inout [[Int]]) {
+        var newGrid = g.filter { row in row.contains(0) }
         let cleared = Self.rows - newGrid.count
         if cleared > 0 {
             let empty = Array(repeating: Array(repeating: 0, count: Self.cols), count: cleared)
             newGrid = empty + newGrid
-            grid = newGrid
+            g = newGrid
             lines += cleared
             level = lines / 10 + 1
             clearEvents.append((nowSec(), cleared))
@@ -411,7 +448,7 @@ final class TetrisEngine {
         } else {
             // 经典计分：1/2/3/4 行 = 100/300/500/800 × 等级
             if cleared > 0 {
-                let base = [0, 100, 300, 500, 800][min(cleared, 4)]
+                let base = Self.lineClearBase[min(cleared, 4)]
                 score += base * level
                 // 经典模式也显示成就文字（Single/Double/Triple/Tetris）
                 setLabel(["", "Single", "Double", "Triple", "Tetris"][min(cleared, 4)])
@@ -444,7 +481,7 @@ final class TetrisEngine {
         case (.full, 3): base = 1600 * level
         case (.mini, 1): base = 200 * level
         case (.mini, 2): base = 400 * level
-        default:         base = [0, 100, 300, 500, 800][min(cleared, 4)] * level
+        default:         base = Self.lineClearBase[min(cleared, 4)] * level
         }
 
         // "困难消除" = Tetris(4) 或 任意带消行的 T-Spin → 维持/触发 B2B
@@ -540,8 +577,9 @@ final class TetrisEngine {
             row[Int.random(in: 0..<cols)] = 0
 
         case .randomMulti:
-            // 多洞：随机挖 2~(cols-1) 个洞（至少留 1 块垃圾，否则空行无意义）
-            let want = min(Int.random(in: 2...11), cols - 1)
+            // 多洞：随机挖 2~(cols-1) 个洞（至少留 1 块垃圾，否则空行无意义）。
+            // cols=10 时即 2~9 个洞，均匀分布。
+            let want = Int.random(in: 2...(cols - 1))
             var holes = Set<Int>()
             while holes.count < want { holes.insert(Int.random(in: 0..<cols)) }
             for h in holes { row[h] = 0 }

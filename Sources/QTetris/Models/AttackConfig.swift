@@ -3,7 +3,7 @@ import Foundation
 /// 攻击模式：决定垃圾行如何开洞。
 enum AttackMode: String, Codable, CaseIterable {
     case randomSingle   // 随机单洞：每行 1 个随机洞（默认，保证可解）
-    case randomMulti    // 随机多洞：每行 2~11 个随机洞
+    case randomMulti    // 随机多洞：每行 2~9 个随机洞（均匀分布，至少留 1 块垃圾）
     case alternating    // 交替间隔：洞间隔一格 + 相邻行错开一格（砖墙错位）
 
     var displayName: String {

@@ -169,6 +169,32 @@ struct Tetromino {
         system == .srs ? srsShapes : shapes
     }
 
+    // MARK: - 零分配热路径形状访问（碰撞检测专用）
+    //
+    // 碰撞检测每帧调用多次（ARR=0 贴墙时单帧可达 10+ 次）。原 `ActivePiece.cells`
+    // 每次都 `.map{}` 堆分配一个 4 元素数组 + 字典哈希查表，是热路径上唯一的真分配点。
+    // 这里把两套形状表「预编译」成按 rawValue 直接索引的扁平数组 [type][rotation] -> [Cell]，
+    // 返回的是存储数组的引用（COW，不复制、不分配），调用方自行叠加位移。
+
+    /// 经典形状扁平表：index = PieceType.rawValue（1...7），[0] 占位不用。
+    private static let classicCells: [[[Cell]]] = buildFlat(shapes)
+    /// SRS 形状扁平表：同上。
+    private static let srsCells: [[[Cell]]] = buildFlat(srsShapes)
+
+    private static func buildFlat(_ dict: [PieceType: [[Cell]]]) -> [[[Cell]]] {
+        var arr = [[[Cell]]](repeating: [], count: 8)   // rawValue 1...7
+        for (type, rots) in dict { arr[type.rawValue] = rots }
+        return arr
+    }
+
+    /// 取某方块某旋转态的「基准相对坐标」（不含 x/y 位移）。
+    /// O(1) 数组索引，返回存储数组引用，**无堆分配、无字典哈希**。
+    @inline(__always)
+    static func baseCells(_ type: PieceType, rotation: Int, system: RotationSystem) -> [Cell] {
+        let r = ((rotation % 4) + 4) % 4
+        return (system == .srs ? srsCells : classicCells)[type.rawValue][r]
+    }
+
     /// 取 SRS 踢墙序列；O 块无踢墙（仅原地测试）。
     static func srsKicks(type: PieceType, from: Int, to: Int) -> [Cell] {
         if type == .O { return [Cell(x:0,y:0)] }
@@ -190,5 +216,16 @@ struct ActivePiece {
         let table = Tetromino.shapes(for: system)
         let shape = table[type]![((rotation % 4) + 4) % 4]
         return shape.map { Cell(x: $0.x + x, y: $0.y + y) }
+    }
+
+    /// 零分配的格子遍历（热路径专用：碰撞检测、锁定）。
+    /// 直接在预编译扁平表上叠加 x/y 位移逐个回调，**不分配中间数组、不做字典哈希**。
+    /// 返回 false 可提前终止（碰撞检测命中即停）。
+    @inline(__always)
+    func forEachCell(_ body: (Int, Int) -> Bool) {
+        let base = Tetromino.baseCells(type, rotation: rotation, system: system)
+        for c in base {
+            if !body(c.x + x, c.y + y) { return }
+        }
     }
 }

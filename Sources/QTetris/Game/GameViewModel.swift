@@ -106,6 +106,14 @@ final class GameViewModel: ObservableObject {
     /// 自定义按键绑定
     @Published var keyBindings = KeyBindings.default { didSet { saveConfig() } }
 
+    /// 下落速度配置（越来越快 / 固定速度）。改动下一局生效（开局前同步到引擎）。
+    @Published var gravityConfig = GravityConfig.default {
+        didSet {
+            engine.core.gravityConfig = gravityConfig
+            saveConfig()
+        }
+    }
+
     /// 速度曲线采样点：每 0.5s 采一次。`t`=自开局起的秒数（用于详细图横坐标）。
     /// 三条线分别是近60秒/近10秒/近3秒的瞬时速度。
     struct SpeedSample { var t: Double; var bps60: Double; var bps10: Double; var bps3: Double }
@@ -230,6 +238,7 @@ final class GameViewModel: ObservableObject {
     func startGame() {
         guard canStartNewGame else { return }   // 冷却期内忽略开局请求
         engine.core.guidelineMode = guidelineMode   // 确保本局采用当前模式
+        engine.core.gravityConfig = gravityConfig    // 确保本局采用当前下落速度配置
         engine.core.start()
         gravityAccum = 0
         attackAccum = 0
@@ -261,8 +270,8 @@ final class GameViewModel: ObservableObject {
 
         let beforeVersion = engine.core.version
 
-        if engine.core.isGameOver || engine.core.isPaused {
-            // 暂停/结束：不处理输入与重力。仅在状态刚变化时刷一次。
+        if engine.core.gameStartTime == 0 || engine.core.isGameOver || engine.core.isPaused {
+            // 未开局/暂停/结束：不处理输入与重力。仅在状态刚变化时刷一次，避免空转。
             syncIfNeeded(now: now, beforeVersion: beforeVersion)
             return
         }
@@ -271,25 +280,35 @@ final class GameViewModel: ObservableObject {
         var movedHorizontally = false
         let lr = leftCh.poll(now: now, dt: dt, config: keyConfig)
         if lr > 0 {
-            let n = (lr == Int.max) ? TetrisEngine.cols : lr
-            for _ in 0..<n { if !engine.core.moveLeft() { break }; movedHorizontally = true }
+            if lr == DASChannel.toWall {
+                if engine.core.moveToWall(dx: -1) { movedHorizontally = true }
+            } else {
+                for _ in 0..<lr { if !engine.core.moveLeft() { break }; movedHorizontally = true }
+            }
         }
         let rr = rightCh.poll(now: now, dt: dt, config: keyConfig)
         if rr > 0 {
-            let n = (rr == Int.max) ? TetrisEngine.cols : rr
-            for _ in 0..<n { if !engine.core.moveRight() { break }; movedHorizontally = true }
+            if rr == DASChannel.toWall {
+                if engine.core.moveToWall(dx: 1) { movedHorizontally = true }
+            } else {
+                for _ in 0..<rr { if !engine.core.moveRight() { break }; movedHorizontally = true }
+            }
         }
         // 移动音效：本帧无论移动了多少格，只播一次（避免高速连发塞满主线程）
         if movedHorizontally, soundOn { SoundPlayer.shared.handle(.move) }
 
-        // 软降连发
+        // 软降连发：触底（softDrop 返回 false）立即停，避免锁定后误降新方块
         let sd = softCh.poll(dt: dt, config: keyConfig)
-        for _ in 0..<sd { engine.core.softDrop() }
+        if sd > 0 {
+            for _ in 0..<sd { if !engine.core.softDrop() { break } }
+        }
 
-        // 重力
+        // 重力：累加器减法保留余数（不清零），避免每次触发丢弃残余时间导致节奏漂移
         gravityAccum += Double(dt) / 1_000_000.0
-        if gravityAccum >= engine.core.gravityInterval {
-            gravityAccum = 0
+        let gi = engine.core.gravityInterval
+        if gravityAccum >= gi {
+            gravityAccum -= gi
+            if gravityAccum >= gi { gravityAccum = 0 }   // 卡顿大 dt 兜底：最多补一步，不爆发
             engine.core.gravityStep()
         }
 
@@ -386,6 +405,13 @@ final class GameViewModel: ObservableObject {
 
     // MARK: - 键盘事件入口（由 KeyCaptureView 调用）
 
+    /// 复位全部输入通道状态。窗口失焦时由 KeyCaptureView 调用，
+    /// 防止"按住方向键时切走窗口、keyUp 边沿丢失"导致的卡键/方块自走。
+    func resetInputState() {
+        leftCh.release(); rightCh.release(); softCh.release()
+        leftPhysicallyDown = false; rightPhysicallyDown = false
+    }
+
     func keyDown(_ key: GameKey, isRepeat: Bool) {
         guard !isRepeat else { return }  // 系统级重复忽略，自己用 DAS/ARR
         let now = MicroClock.now()
@@ -479,6 +505,10 @@ final class GameViewModel: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("keyconfig.json")
     }
+    // 配置写盘防抖：拖动滑块时 didSet 会高频触发，取消上一个 pending 任务，
+    // 0.4s 内无新变更才真正落盘；写盘本身放后台串行队列，不阻塞主线程。
+    private var saveWorkItem: DispatchWorkItem?
+    private static let saveQueue = DispatchQueue(label: "qtetris.config.save", qos: .utility)
     private func saveConfig() {
         guard !isLoadingConfig else { return }
         let s = PersistedSettings(key: keyConfig, soundOn: soundOn,
@@ -488,8 +518,15 @@ final class GameViewModel: ObservableObject {
                                   ghostEnabled: ghostEnabled,
                                   holdEnabled: holdEnabled,
                                   keyBindings: keyBindings,
-                                  attackConfig: attackConfig)
-        if let data = try? JSONEncoder().encode(s) { try? data.write(to: configURL) }
+                                  attackConfig: attackConfig,
+                                  gravityConfig: gravityConfig)
+        let url = configURL
+        saveWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(s) { try? data.write(to: url) }
+        }
+        saveWorkItem = work
+        Self.saveQueue.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
     private func loadConfig() {
         guard let data = try? Data(contentsOf: configURL) else { return }
@@ -507,6 +544,8 @@ final class GameViewModel: ObservableObject {
             holdEnabled = s.holdEnabled ?? true
             keyBindings = s.keyBindings ?? .default
             attackConfig = s.attackConfig ?? .default
+            gravityConfig = s.gravityConfig ?? .default
+            engine.core.gravityConfig = gravityConfig
         } else if let c = try? JSONDecoder().decode(KeyRepeatConfig.self, from: data) {
             // 旧格式兼容：只有键盘配置
             keyConfig = c
@@ -526,6 +565,7 @@ private struct PersistedSettings: Codable {
     var holdEnabled: Bool?               // 可选 → 向下兼容旧 json
     var keyBindings: KeyBindings?        // 可选 → 向下兼容旧 json
     var attackConfig: AttackConfig?      // 可选 → 向下兼容旧 json
+    var gravityConfig: GravityConfig?    // 可选 → 向下兼容旧 json
 }
 
 enum GameKey { case left, right, down, rotate, rotateCCW, hardDrop, hold, pause }

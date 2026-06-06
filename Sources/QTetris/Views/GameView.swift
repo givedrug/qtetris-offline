@@ -3,14 +3,20 @@ import AppKit
 import CoreImage
 
 /// 从 SwiftPM 资源 bundle (Bundle.module) 加载图片。
+/// 带静态缓存：同名图片只在首次访问时做磁盘 IO + PNG 解码，之后复用同一 NSImage 实例，
+/// 避免像 board_bg（800×600）这种大图被 body 每帧（~60fps）反复解码。
 enum Res {
+    static var cache: [String: NSImage] = [:]
     static func image(_ name: String) -> Image {
         if let ns = nsImage(name) { return Image(nsImage: ns) }
         return Image(systemName: "questionmark.square")
     }
     static func nsImage(_ name: String) -> NSImage? {
-        if let url = Bundle.module.url(forResource: name, withExtension: "png") {
-            return NSImage(contentsOf: url)
+        if let cached = cache[name] { return cached }
+        if let url = Bundle.module.url(forResource: name, withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            cache[name] = img
+            return img
         }
         return nil
     }
@@ -61,8 +67,8 @@ enum BlockSprites {
     /// 用 CoreImage 把贴图转成灰阶（饱和度=0），保留原本明暗层次，仅去掉颜色
     private static func monochrome(_ src: NSImage) -> NSImage {
         guard let tiff = src.tiffRepresentation,
-              let ciInput = CIImage(data: tiff) else { return src }
-        let filter = CIFilter(name: "CIColorControls")!
+              let ciInput = CIImage(data: tiff),
+              let filter = CIFilter(name: "CIColorControls") else { return src }
         filter.setValue(ciInput, forKey: kCIInputImageKey)
         filter.setValue(0.0, forKey: kCIInputSaturationKey)   // 饱和度归零 → 黑白
         guard let outCI = filter.outputImage else { return src }
@@ -70,6 +76,104 @@ enum BlockSprites {
         let out = NSImage(size: src.size)
         out.addRepresentation(rep)
         return out
+    }
+}
+
+/// 集中调色板 + 画布尺寸常量。
+/// 纯重构：所有数值与原先散落在各处的魔法数 **完全一致**，仅集中到一处便于维护，
+/// 不改变任何颜色 / 渐变 / 视觉效果。
+enum Palette {
+    // 画布尺寸（Figma 800×600）
+    static let canvasW: CGFloat = 800
+    static let canvasH: CGFloat = 600
+
+    // 棋盘外围渐变边框灰色 (128,128,128)
+    static let borderGray = Color(red: 128.0/255, green: 128.0/255, blue: 128.0/255)
+    // 棋盘空格底色 #353535（与背景图凹槽同色）
+    static let boardBase = Color(red: 53/255, green: 53/255, blue: 53/255)
+
+    // 控制按钮背景板：青蓝金属渐变 + 描边
+    static let panelGradient = LinearGradient(
+        colors: [Color(red: 0.13, green: 0.30, blue: 0.34),
+                 Color(red: 0.07, green: 0.18, blue: 0.21)],
+        startPoint: .top, endPoint: .bottom)
+    static let panelStroke = Color(red: 0.35, green: 0.62, blue: 0.65)
+
+    // 单个金属按钮：青蓝金属渐变 + 描边（与背景板同属青蓝金属系，但明度更高）
+    static let buttonGradient = LinearGradient(
+        colors: [Color(red: 0.30, green: 0.52, blue: 0.56),
+                 Color(red: 0.14, green: 0.30, blue: 0.34)],
+        startPoint: .top, endPoint: .bottom)
+    static let buttonStroke = Color(red: 0.50, green: 0.80, blue: 0.83)
+
+    // 按钮文字：游戏进行中调暗黄绿 / 否则亮黄绿
+    static let btnTextDim = Color(red: 0.42, green: 0.55, blue: 0.12)
+    static let btnTextBright = Color(red: 0.78, green: 1.0, blue: 0.20)
+
+    // 攻击信息条文字
+    static let attackLeft = Color(red: 0.85, green: 1.0, blue: 0.45)
+    static let attackRight = Color(red: 1.0, green: 0.78, blue: 0.35)
+
+    // 统计面板浅蓝底 + 红标签 + 深蓝值
+    static let statBg = Color(red: 220/255, green: 254/255, blue: 254/255)
+    static let statLabel = Color(red: 0.80, green: 0.18, blue: 0.18)
+    static let statValue = Color(red: 0.05, green: 0.12, blue: 0.25)
+
+    // 三条速度曲线配色（蓝60s / 橙10s / 红3s）
+    static let c60 = Color(red: 0.20, green: 0.45, blue: 0.85)
+    static let c10 = Color(red: 0.95, green: 0.55, blue: 0.10)
+    static let c3  = Color(red: 0.85, green: 0.20, blue: 0.30)
+}
+
+/// 方块默认朝向(旋转态 0)的形状 + 包围盒，安全解包（找不到返回 nil）。
+/// 供 NEXT / Hold 预览复用，消除两处重复的强解包 `shapes[type]![0]` + 包围盒计算。
+struct ShapeBounds {
+    let shape: [Cell]
+    let minX: Int, maxX: Int, minY: Int, maxY: Int
+    var wCells: Int { maxX - minX + 1 }
+    var hCells: Int { maxY - minY + 1 }
+}
+func shapeBounds(_ type: PieceType) -> ShapeBounds? {
+    guard let shape = Tetromino.shapes[type]?.first, !shape.isEmpty else { return nil }
+    let xs = shape.map(\.x), ys = shape.map(\.y)
+    return ShapeBounds(shape: shape,
+                       minX: xs.min() ?? 0, maxX: xs.max() ?? 0,
+                       minY: ys.min() ?? 0, maxY: ys.max() ?? 0)
+}
+
+/// 棋盘外围 3px 渐变边框（H2）：完全静态、不依赖任何 state，
+/// 抽成独立子视图 + `.drawingGroup()` 让 GPU 缓存为位图，避免随主 body 每帧重跑 48 层 stroke。
+/// 视觉与原 Canvas 实现逐像素一致（灰色128 外透明→内实色、3px、同心圆角无接缝）。
+struct BoardBorderView: View {
+    let boardRect: CGRect
+    var body: some View {
+        Canvas { ctx, size in
+            let W = size.width, H = size.height
+            let t: CGFloat = 3                       // 边厚
+            let rInner: CGFloat = 2                  // 棋盘侧(内)圆角
+            let rOuter = rInner + t                  // 外缘圆角
+            let baseOpacity: Double = 0.70
+
+            // 从外缘(透明)向内缘(实色)叠加细描边，步距远小于 1px 保证平滑
+            let n = 48
+            for k in 0..<n {
+                let frac = Double(k) / Double(n - 1)   // 0=外缘, 1=内缘(贴棋盘)
+                let inset = CGFloat(frac) * t          // 距外缘的内缩量 0..t
+                let opacity = frac * baseOpacity       // 外透明 → 内实色
+                let rect = CGRect(x: inset, y: inset,
+                                  width: W - 2*inset, height: H - 2*inset)
+                let corner = max(0, rOuter - inset)    // 同步收圆角
+                ctx.stroke(
+                    Path(roundedRect: rect, cornerRadius: corner, style: .continuous),
+                    with: .color(Palette.borderGray.opacity(opacity)),
+                    lineWidth: t / CGFloat(n - 1) * 2  // 略宽于步距，互相叠盖防缝隙
+                )
+            }
+        }
+        .frame(width: boardRect.width + 6, height: boardRect.height + 6)
+        .offset(x: boardRect.minX - 3, y: boardRect.minY - 3)
+        .drawingGroup()           // GPU 缓存静态位图
+        .allowsHitTesting(false)
     }
 }
 
@@ -81,7 +185,8 @@ struct GameView: View {
     @State private var chartPanel: ChartPanelController?
 
     // 中央主棋盘黑区（Figma 校准）
-    private let boardRect = CGRect(x: 389, y: 138, width: 192, height: 336)
+    // 184×368 → 格子 18.4×18.4 正方形；位置贴合凹槽，不冒出上沿。
+    private let boardRect = CGRect(x: 394, y: 111, width: 184, height: 368)
     // NEXT 预览框（Figma 校准 x291 y138 86×147）；虚线分隔在 y≈211。
     private let nextRect = CGRect(x: 291, y: 138, width: 86, height: 147)
     private let nextDividerY: CGFloat = 211 - 138   // 相对 nextRect 顶部的分隔线
@@ -92,11 +197,11 @@ struct GameView: View {
     // 棋盘正上方的绿色光泽框（像素探测：x390 y49 192×56）——放消行成就文字
     private let greenBoxRect = CGRect(x: 390, y: 49, width: 192, height: 56)
     // 暂存(Hold)框：放在 NEXT 框(x291 y138)正上方的 MAP 框区域内，只画方块、无边框无文字
-    private let holdRect = CGRect(x: 291, y: 50, width: 86, height: 84)
-    // 道具栏深色槽（像素实测 y495-511）：放「下一波倒计时 · 累计攻击行数」
-    private let itemBarRect = CGRect(x: 391, y: 495, width: 188, height: 16)
-    // 道具说明深色槽（像素实测 y531-547）：放「攻击速度 · 攻击模式」
-    private let itemDescRect = CGRect(x: 391, y: 531, width: 188, height: 16)
+    private let holdRect = CGRect(x: 291, y: 48, width: 86, height: 84)
+    // 道具栏深色槽（Figma 校准）：放「下一波倒计时 · 累计攻击行数」
+    private let itemBarRect = CGRect(x: 391, y: 495, width: 188, height: 21)
+    // 道具说明深色槽（Figma 校准）：放「攻击速度 · 攻击模式」
+    private let itemDescRect = CGRect(x: 391, y: 531, width: 188, height: 21)
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -110,6 +215,37 @@ struct GameView: View {
             BoardCanvas(engine: vm.engine, rect: boardRect, showGhost: vm.ghostEnabled)
                 .frame(width: boardRect.width, height: boardRect.height)
                 .offset(x: boardRect.minX, y: boardRect.minY)
+
+            // 棋盘外围 3px 渐变边框：从内侧(贴棋盘)偏灰白 → 外侧透明，四角圆角无接缝。
+            // 做法：同心圆角矩形描边叠加(距离场)，直边法向淡出、四角圆弧径向淡出，
+            // 避免“四条边各自单向渐变”在角落拼接出现的接缝/暗块。
+            Canvas { ctx, size in
+                let W = size.width, H = size.height
+                let t: CGFloat = 3                       // 边厚
+                let rInner: CGFloat = 2                  // 棋盘侧(内)圆角
+                let rOuter = rInner + t                  // 外缘圆角
+                let baseOpacity: Double = 0.70
+                let r = 128.0/255, g = 128.0/255, b = 128.0/255  // 灰色
+
+                // 从外缘(透明)向内缘(实色)叠加细描边，步距远小于 1px 保证平滑
+                let n = 48
+                for k in 0..<n {
+                    let frac = Double(k) / Double(n - 1)   // 0=外缘, 1=内缘(贴棋盘)
+                    let inset = CGFloat(frac) * t          // 距外缘的内缩量 0..t
+                    let opacity = frac * baseOpacity       // 外透明 → 内实色
+                    let rect = CGRect(x: inset, y: inset,
+                                      width: W - 2*inset, height: H - 2*inset)
+                    let corner = max(0, rOuter - inset)    // 同步收圆角
+                    ctx.stroke(
+                        Path(roundedRect: rect, cornerRadius: corner, style: .continuous),
+                        with: .color(Color(red: r, green: g, blue: b).opacity(opacity)),
+                        lineWidth: t / CGFloat(n - 1) * 2  // 略宽于步距，互相叠盖防缝隙
+                    )
+                }
+            }
+            .frame(width: boardRect.width + 6, height: boardRect.height + 6)
+            .offset(x: boardRect.minX - 3, y: boardRect.minY - 3)
+            .allowsHitTesting(false)
 
             // 现代模式成就提示（T-Spin / Tetris / B2B / Combo）——显示在棋盘上方的绿色框里，仅文字居中小字号
             ClearLabelFlash(snapshot: vm.engine.snapshot, frame: greenBoxRect)
@@ -159,7 +295,8 @@ struct GameView: View {
                          ghostEnabled: $vm.ghostEnabled,
                          holdEnabled: $vm.holdEnabled,
                          keyBindings: $vm.keyBindings,
-                         attackConfig: $vm.attackConfig)
+                         attackConfig: $vm.attackConfig,
+                         gravityConfig: $vm.gravityConfig)
             .frame(width: 440)
         }
         .onAppear {
@@ -304,6 +441,11 @@ struct BoardCanvas: View {
             let cols = TetrisEngine.cols, rows = TetrisEngine.rows
             let cw = size.width / CGFloat(cols)
             let ch = size.height / CGFloat(rows)
+
+            // 底层铺一层与背景图凹槽同色的灰黑实心底(rgb 53,53,53 = #353535)，
+            // 空格显示这层纯色而非透出背景图，保证棋盘区域颜色一致、不“穿透”。
+            ctx.fill(Path(CGRect(origin: .zero, size: size)),
+                     with: .color(Color(red: 53/255, green: 53/255, blue: 53/255)))
 
             func cellRect(_ col: Int, _ row: Int) -> CGRect {
                 CGRect(x: CGFloat(col)*cw, y: CGFloat(row)*ch, width: cw, height: ch)
@@ -541,7 +683,7 @@ struct SpeedChart: View {
             }
 
             // Y 轴最大值：所有数据峰值，至少 1.0，留 15% 余量
-            let peak = history.flatMap { [$0.bps60, $0.bps10, $0.bps3] }.max() ?? 1
+            let peak = history.reduce(1.0) { max($0, max($1.bps60, max($1.bps10, $1.bps3))) }
             let maxY = max(1.0, peak * 1.15)
             let n = history.count
             let pad: CGFloat = 3
@@ -640,7 +782,7 @@ struct DetailedSpeedChart: View {
             }
 
             let maxT = max(history.last!.t, 1)
-            let peak = history.flatMap { [$0.bps60, $0.bps10, $0.bps3] }.max() ?? 1
+            let peak = history.reduce(1.0) { max($0, max($1.bps60, max($1.bps10, $1.bps3))) }
             let maxY = max(1.0, ceilNice(peak * 1.1))
 
             func px(_ t: Double) -> CGFloat { ox + plotW * CGFloat(t / maxT) }

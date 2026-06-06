@@ -19,6 +19,26 @@ struct KeyCaptureView: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             window?.makeFirstResponder(self)
             startCursorWatch()
+            registerResignObserver()
+        }
+
+        // MARK: 失焦复位：窗口失去 key 状态时，按住的键 keyUp 边沿会丢失，
+        // 导致方块卡着自走。此时清空修饰键集合并复位 vm 的全部输入通道。
+        private var resignObserver: NSObjectProtocol?
+        private func registerResignObserver() {
+            if let o = resignObserver { NotificationCenter.default.removeObserver(o) }
+            guard let win = window else { return }
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: win, queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                // 对仍记为按下的修饰键补发 keyUp，再清空集合
+                for code in self.modifierDown {
+                    if let k = self.gameKey(forCode: code) { self.vm?.keyUp(k) }
+                }
+                self.modifierDown.removeAll()
+                self.vm?.resetInputState()
+            }
         }
 
         // MARK: 鼠标光标管理：游戏进行中静止则隐藏，一晃鼠标立刻重新显示（类似视频播放器）
@@ -71,6 +91,7 @@ struct KeyCaptureView: NSViewRepresentable {
         deinit {
             cursorTimer?.invalidate()
             if cursorHidden { NSCursor.unhide() }
+            if let o = resignObserver { NotificationCenter.default.removeObserver(o) }
         }
 
         /// 用 vm 里的自定义按键绑定映射 keyCode → GameKey
@@ -134,6 +155,7 @@ struct SettingsView: View {
     @Binding var holdEnabled: Bool
     @Binding var keyBindings: KeyBindings
     @Binding var attackConfig: AttackConfig
+    @Binding var gravityConfig: GravityConfig
     @Environment(\.dismiss) private var dismiss
 
     /// 正在等待按键录入的动作（nil = 未在改键）
@@ -179,6 +201,10 @@ struct SettingsView: View {
                         Text("把当前方块暂存起来，之后再取出；每个方块落定前只能暂存一次。")
                             .font(.system(size: 11)).foregroundColor(.secondary)
                     }
+
+                    Divider()
+
+                    gravitySection
 
                     Divider()
 
@@ -270,6 +296,7 @@ struct SettingsView: View {
                     keyBindings = .default
                     ghostEnabled = true
                     holdEnabled = true
+                    gravityConfig = .default
                 }
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -277,6 +304,67 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 14)
+        }
+    }
+
+    // MARK: - 下落速度设置区
+
+    private var gravitySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("下落速度").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Picker("", selection: $gravityConfig.mode) {
+                    ForEach(GravityConfig.Mode.allCases, id: \.self) { m in
+                        Text(m.displayName).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 180)
+            }
+            Text(gravityConfig.mode == .progressive
+                 ? "越来越快：每消 10 行升 1 级，每级方块下落更快，直到封顶（经典手感）。"
+                 : "固定速度：整局保持同一下落速度，不随等级变化（练手 / 纯比手速）。")
+                .font(.system(size: 11)).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // 固定速度专属：预设 + 滑块
+            if gravityConfig.mode == .fixed {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("预设").font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 5) {
+                        ForEach(GravityConfig.FixedPreset.allCases, id: \.self) { preset in
+                            let hit = abs(gravityConfig.fixedInterval - preset.interval) < 0.001
+                            Button(preset.rawValue) { gravityConfig.fixedInterval = preset.interval }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .font(.system(size: 12))
+                                .tint(hit ? .accentColor : nil)
+                                .background(hit ? Color.accentColor.opacity(0.18) : .clear)
+                                .cornerRadius(5)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("下落间隔").font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        Text(String(format: "%.2f 秒/格 · %.1f 格/秒",
+                                    gravityConfig.fixedInterval, 1.0 / gravityConfig.fixedInterval))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    // 滑块向左=快(值小)更直觉：用反向映射
+                    Slider(value: Binding(
+                        get: { GravityConfig.fixedRange.upperBound + GravityConfig.fixedRange.lowerBound - gravityConfig.fixedInterval },
+                        set: { gravityConfig.fixedInterval = GravityConfig.fixedRange.upperBound + GravityConfig.fixedRange.lowerBound - $0 }
+                    ), in: GravityConfig.fixedRange)
+                    Text("每格自动下落的间隔，越小越快。向右更快。")
+                        .font(.system(size: 11)).foregroundColor(.secondary)
+                }
+            }
         }
     }
 
